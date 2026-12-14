@@ -179,7 +179,8 @@ pub(super) fn extract_marker_lines(
     let mut max_width = crate::units::Pt::ZERO;
     let mut line_height_pt = crate::units::Pt::ZERO;
 
-    for line in parley_layout.lines() {
+    // pdfmadness: skip Parley's trailing cursor line, as in layout.
+    for line in blitz_dom::node::TextLayout::content_lines(parley_layout) {
         let metrics = line.metrics();
         if line_height_pt == crate::units::Pt::ZERO {
             // Marker-row height returned from this fn (a distinct value from the

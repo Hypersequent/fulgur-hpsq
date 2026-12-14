@@ -210,6 +210,9 @@ impl Engine {
             );
         gcpm.extend_from(link_gcpm);
 
+        // pdfmadness: registered images get their own size before the first layout.
+        crate::blitz_adapter::set_image_intrinsic_sizes(&mut doc, self.assets.as_ref());
+
         // Inline `<style>` blocks in the HTML are parsed by stylo for
         // regular CSS but never passed through `parse_gcpm`. Walk the
         // DOM to collect any `@page`, margin-box, running-element, and

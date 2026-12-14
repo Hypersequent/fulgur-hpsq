@@ -8,9 +8,28 @@ use crate::draw_primitives::{BlockStyle, BorderStyleValue};
 use crate::units::F32Units;
 
 pub(super) fn apply_to(style: &mut BlockStyle, ctx: &StyleContext<'_>) {
-    // Border color (use top border color for all sides for simplicity)
+    // Border colors: one per side. `border_color` keeps the top color for
+    // callers that only know a single color.
     let bc = ctx.styles.clone_border_top_color();
     style.border_color = absolute_to_rgba(bc.resolve_to_absolute(ctx.current_color));
+    style.border_side_colors = Some([
+        style.border_color,
+        absolute_to_rgba(
+            ctx.styles
+                .clone_border_right_color()
+                .resolve_to_absolute(ctx.current_color),
+        ),
+        absolute_to_rgba(
+            ctx.styles
+                .clone_border_bottom_color()
+                .resolve_to_absolute(ctx.current_color),
+        ),
+        absolute_to_rgba(
+            ctx.styles
+                .clone_border_left_color()
+                .resolve_to_absolute(ctx.current_color),
+        ),
+    ]);
 
     // Border radii. Stylo evaluates length-percentage values in CSS px
     // space, so we feed it the CSS-px border-box basis and convert the
@@ -43,12 +62,51 @@ pub(super) fn apply_to(style: &mut BlockStyle, ctx: &StyleContext<'_>) {
         ],
     ];
 
+    clamp_radii(&mut style.border_radii, width, height);
+
     style.border_styles = [
         map_border_style(ctx.styles.clone_border_top_style()),
         map_border_style(ctx.styles.clone_border_right_style()),
         map_border_style(ctx.styles.clone_border_bottom_style()),
         map_border_style(ctx.styles.clone_border_left_style()),
     ];
+}
+
+/// Make radii finite and apply the overlap rule of CSS Backgrounds 3 §5.5:
+/// when adjacent radii exceed the box, all of them are scaled down together.
+/// Without this `border-radius: calc(infinity * 1px)` (Tailwind's
+/// `rounded-full`) and `9999px` on a small box produce no usable curve.
+/// `width` / `height` are the border box in CSS px; radii are in pt.
+fn clamp_radii(radii: &mut [[crate::units::Pt; 2]; 4], width: f32, height: f32) {
+    let w = width.as_px().in_pt().to_f32().max(0.0);
+    let h = height.as_px().in_pt().to_f32().max(0.0);
+    let mut r = radii.map(|[rx, ry]| [rx.to_f32(), ry.to_f32()]);
+    // One cap for both axes: the overlap rule below then scales a huge
+    // radius to half the shorter side on both axes (a pill, not an ellipse).
+    let cap = w.max(h) * 2.0;
+    for corner in r.iter_mut() {
+        for value in corner.iter_mut() {
+            if value.is_nan() || *value < 0.0 {
+                *value = 0.0;
+            } else if !value.is_finite() || *value > cap {
+                *value = cap;
+            }
+        }
+    }
+    // Order: top-left, top-right, bottom-right, bottom-left.
+    let sums = [
+        (r[0][0] + r[1][0], w), // top
+        (r[3][0] + r[2][0], w), // bottom
+        (r[0][1] + r[3][1], h), // left
+        (r[1][1] + r[2][1], h), // right
+    ];
+    let mut factor = 1.0_f32;
+    for (sum, side) in sums {
+        if sum > side && sum > 0.0 {
+            factor = factor.min(side / sum);
+        }
+    }
+    *radii = r.map(|[rx, ry]| [(rx * factor).as_pt(), (ry * factor).as_pt()]);
 }
 
 /// Resolve one border-radius corner component to PDF pt. Stylo resolves the
@@ -64,7 +122,7 @@ fn resolve_radius(
     radius_css_px.as_px().in_pt()
 }
 
-fn map_border_style(bs: style::values::specified::BorderStyle) -> BorderStyleValue {
+pub(super) fn map_border_style(bs: style::values::specified::BorderStyle) -> BorderStyleValue {
     use style::values::specified::BorderStyle as BS;
     match bs {
         BS::None | BS::Hidden => BorderStyleValue::None,

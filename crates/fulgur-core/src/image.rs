@@ -8,6 +8,8 @@ pub enum ImageFormat {
     Png,
     Jpeg,
     Gif,
+    /// pdfmadness: WebP, lossy or lossless (krilla decodes it).
+    Webp,
 }
 
 impl ImageFormat {
@@ -18,6 +20,7 @@ impl ImageFormat {
             ImageFormat::Png => krilla::image::Image::from_png(data, true).map_err(|_| ()),
             ImageFormat::Jpeg => krilla::image::Image::from_jpeg(data, true).map_err(|_| ()),
             ImageFormat::Gif => krilla::image::Image::from_gif(data, true).map_err(|_| ()),
+            ImageFormat::Webp => krilla::image::Image::from_webp(data, true).map_err(|_| ()),
         }
     }
 }
@@ -25,7 +28,7 @@ impl ImageFormat {
 /// Classification of an asset's bytes for rendering path selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssetKind {
-    /// Raster image (PNG/JPEG/GIF) → renders via `ImageRender`.
+    /// Raster image (PNG/JPEG/GIF/WebP) → renders via `ImageRender`.
     Raster(ImageFormat),
     /// SVG vector image → renders via `SvgRender`.
     Svg,
@@ -56,7 +59,14 @@ impl AssetKind {
                 break;
             }
         }
-        if slice.starts_with(b"<?xml") || slice.starts_with(b"<svg") {
+        // pdfmadness: match the SDK's SVG signatures. Registered SVGZ files
+        // pass through bounded decompression before handing them to usvg.
+        if data.starts_with(&[0x1f, 0x8b])
+            || slice.starts_with(b"<!--")
+            || slice.starts_with(b"<!DOCTYPE svg")
+            || slice.starts_with(b"<?xml")
+            || slice.starts_with(b"<svg")
+        {
             return AssetKind::Svg;
         }
         AssetKind::Unknown
@@ -99,6 +109,39 @@ impl ImageRender {
     /// Returns None if the data is too short or malformed.
     pub fn decode_dimensions(data: &[u8], format: ImageFormat) -> Option<(u32, u32)> {
         match format {
+            // pdfmadness: the size is in the first chunk after the RIFF header, in one of
+            // three layouts: extended (VP8X), lossless (VP8L) or lossy (VP8).
+            ImageFormat::Webp => {
+                if Self::detect_format(data) != Some(ImageFormat::Webp) {
+                    return None;
+                }
+                // Bound the first payload by both declared sizes and the
+                // actual file. A short chunk cannot borrow the next header.
+                let size = u32::from_le_bytes(data[4..8].try_into().ok()?) as usize;
+                let riff = data[8..].get(..size)?;
+                let len = u32::from_le_bytes(riff.get(8..12)?.try_into().ok()?) as usize;
+                let chunk = riff[12..].get(..len)?;
+                match &riff[4..8] {
+                    // The canvas, including for animated files (Krilla paints frame one).
+                    b"VP8X" if len >= 10 => {
+                        let w = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], 0]) + 1;
+                        let h = u32::from_le_bytes([chunk[7], chunk[8], chunk[9], 0]) + 1;
+                        w.checked_mul(h).map(|_| (w, h))
+                    }
+                    b"VP8L" if len >= 5 && chunk[0] == 0x2f => {
+                        let bits = u32::from_le_bytes(chunk[1..5].try_into().ok()?);
+                        // The high three version bits must be zero.
+                        (bits >> 29 == 0)
+                            .then_some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+                    }
+                    b"VP8 " if len >= 10 && chunk[0] & 1 == 0 && chunk[3..6] == [0x9d, 1, 0x2a] => {
+                        let w = u16::from_le_bytes([chunk[6], chunk[7]]) & 0x3fff;
+                        let h = u16::from_le_bytes([chunk[8], chunk[9]]) & 0x3fff;
+                        (w != 0 && h != 0).then_some((w as u32, h as u32))
+                    }
+                    _ => None,
+                }
+            }
             ImageFormat::Png => {
                 // PNG IHDR: bytes 16..20 = width (BE u32), 20..24 = height (BE u32)
                 if data.len() < 24 {
@@ -161,6 +204,8 @@ impl ImageRender {
             Some(ImageFormat::Jpeg)
         } else if data.starts_with(b"GIF") {
             Some(ImageFormat::Gif)
+        } else if data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP" {
+            Some(ImageFormat::Webp)
         } else {
             None
         }
@@ -184,6 +229,54 @@ mod tests {
     const MINIMAL_GIF: &[u8] = &[
         0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x3B,
     ];
+
+    // pdfmadness: synthetic dimension headers, including odd chunk padding.
+    fn webp(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut bytes = b"RIFF\0\0\0\0WEBP".to_vec();
+        bytes.extend(tag);
+        bytes.extend((payload.len() as u32).to_le_bytes());
+        bytes.extend(payload);
+        if payload.len() % 2 == 1 {
+            bytes.push(0);
+        }
+        let size = bytes.len() as u32 - 8;
+        bytes[4..8].copy_from_slice(&size.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn webp_dimensions() {
+        let dims = |data: &[u8]| ImageRender::decode_dimensions(data, ImageFormat::Webp);
+        let lossy = webp(b"VP8 ", &[0, 0, 0, 0x9d, 1, 0x2a, 0x23, 0xc1, 0x45, 0x82]);
+        assert_eq!(
+            AssetKind::detect(&lossy),
+            AssetKind::Raster(ImageFormat::Webp)
+        );
+        assert_eq!(dims(&lossy), Some((0x123, 0x245)));
+        let lossless = webp(b"VP8L", &[0x2f, 0xff, 0x7f, 0, 0x10]);
+        assert_eq!(dims(&lossless), Some((16384, 2)));
+        for flags in [0, 2] {
+            assert_eq!(
+                dims(&webp(b"VP8X", &[flags, 0, 0, 0, 1, 2, 3, 4, 5, 0])),
+                Some((0x30202, 0x505))
+            );
+        }
+        for n in 0..lossy.len() {
+            assert_eq!(dims(&lossy[..n]), None);
+        }
+        let mut short = lossy.clone();
+        short[16] = 9;
+        assert_eq!(dims(&short), None);
+        short = lossy;
+        short[4] = 16;
+        assert_eq!(dims(&short), None);
+        assert_eq!(dims(&webp(b"VP8L", &[0x2f, 0, 0, 0, 0x20])), None);
+        assert_eq!(
+            dims(&webp(b"VP8 ", &[0, 0, 0, 0x9d, 1, 0x2a, 0, 0, 1, 0])),
+            None
+        );
+        assert_eq!(dims(&webp(b"VP8X", &[0xff; 10])), None);
+    }
 
     #[test]
     fn test_png_dimensions() {

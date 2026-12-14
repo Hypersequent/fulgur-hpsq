@@ -2650,15 +2650,11 @@ fn draw_image_inner_paint(
 }
 
 fn decode_image_for_v2(entry: &crate::drawables::ImageEntry) -> Option<krilla::image::Image> {
-    use crate::image::ImageFormat;
-    use krilla::image::Image;
-    let data: krilla::Data = entry.image_data.clone().into();
-    let image_result = match entry.format {
-        ImageFormat::Png => Image::from_png(data, true),
-        ImageFormat::Jpeg => Image::from_jpeg(data, true),
-        ImageFormat::Gif => Image::from_gif(data, true),
-    };
-    image_result.ok()
+    // pdfmadness: share the decoder dispatch with backgrounds, markers and pseudo images.
+    entry
+        .format
+        .to_krilla_image(entry.image_data.clone().into())
+        .ok()
 }
 
 /// v2 SVG draw. Mirrors `svg::SvgRender::draw`.
@@ -3433,8 +3429,7 @@ fn draw_paragraph_inner_paint(
     // `dispatch_inline_box_content` under a translate transform that
     // moves the body-relative geometry dispatch position to the
     // inline-flow position computed from `ib.x_offset` and
-    // `ib.computed_y` (the latter folds in the CSS 2.1 §10.8.1
-    // baseline_shift correction from `convert/inline_root.rs:493`).
+    // `ib.computed_y` (pdfmadness: resolved by Blitz during inline layout).
     let inline_box_ctx = Some(crate::paragraph::InlineBoxRenderCtx {
         drawables,
         geometry,

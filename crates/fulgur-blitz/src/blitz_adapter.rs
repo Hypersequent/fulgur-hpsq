@@ -87,7 +87,7 @@ pub fn is_list_position_inside(pos: &ListItemLayoutPosition) -> bool {
 
 /// Extract per-line height (CSS px) from a `parley::Layout`.
 ///
-/// Returns one `f32` per line, matching `layout.lines().count()`. The
+/// pdfmadness: Returns one `f32` per CSS line, excluding the trailing cursor line. The
 /// height is parley's absolute `LineMetrics::line_height` field — the
 /// pen-advance the renderer applies when stacking the line below the
 /// previous one. This matches what `convert::inline_root` already reads
@@ -97,8 +97,7 @@ pub fn is_list_position_inside(pos: &ListItemLayoutPosition) -> bool {
 /// Used by `multicol_layout::slice_lines_by_budget` to split an
 /// inline-root paragraph across multicol columns (fulgur-6q5).
 pub fn parley_line_heights(layout: &parley::Layout<blitz_dom::node::TextBrush>) -> Vec<f32> {
-    layout
-        .lines()
+    blitz_dom::node::TextLayout::content_lines(layout)
         .map(|line| line.metrics().line_height)
         .collect()
 }
@@ -424,6 +423,9 @@ fn parse_inner(
         ColorScheme::Light,
     );
 
+    // Text inside inline SVG is laid out by usvg with its own font database.
+    blitz_dom::util::set_svg_fonts(font_data);
+
     let font_ctx = if font_data.is_empty() && system_fonts {
         // No bundled fonts and system fonts allowed: let Blitz use its own
         // default FontContext (system fonts enabled).
@@ -437,10 +439,15 @@ fn parse_inner(
             collection,
             source_cache: parley::fontique::SourceCache::new(Default::default()),
         };
+        let mut registered: Vec<(parley::fontique::FamilyId, Arc<Vec<u8>>, u32)> = Vec::new();
         for data in font_data {
             let blob: parley::fontique::Blob<u8> = (**data).clone().into();
-            ctx.collection.register_fonts(blob, None);
+            for (family, fonts) in ctx.collection.register_fonts(blob, None) {
+                let index = fonts.first().map(|f| f.index()).unwrap_or(0);
+                registered.push((family, Arc::clone(data), index));
+            }
         }
+        install_bundled_font_roles(&mut ctx.collection, &registered);
         Some(ctx)
     };
 
@@ -453,6 +460,130 @@ fn parse_inner(
     };
 
     HtmlDocument::from_html(html, config)
+}
+
+/// Give bundled fonts the roles that system fonts play on a desktop.
+///
+/// Without system fonts (always the case on `wasm32-unknown-unknown`) the
+/// generic families (`sans-serif`, `serif`, `monospace`, ...) resolve to
+/// nothing and there is no per-script fallback, so text whose `font-family`
+/// does not name a bundled font exactly is laid out with no glyphs. This
+/// appends every bundled family to the generic family that fits its name and
+/// to the fallback list of each script whose sample text it covers. Entries
+/// are appended, so system fonts (when present) keep priority.
+fn install_bundled_font_roles(
+    collection: &mut parley::fontique::Collection,
+    registered: &[(parley::fontique::FamilyId, Arc<Vec<u8>>, u32)],
+) {
+    use parley::fontique::{FamilyId, GenericFamily, Script};
+    use skrifa::MetadataProvider;
+
+    if registered.is_empty() {
+        return;
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind {
+        Sans,
+        Serif,
+        Mono,
+    }
+
+    let covers = |data: &[u8], index: u32, sample: &str| -> bool {
+        let Ok(font) = skrifa::FontRef::from_index(data, index) else {
+            return false;
+        };
+        let charmap = font.charmap();
+        let mut total = 0_u32;
+        let mut mapped = 0_u32;
+        for ch in sample.chars().filter(|c| !c.is_whitespace()) {
+            total += 1;
+            if charmap.map(ch).is_some() {
+                mapped += 1;
+            }
+        }
+        // Samples are short; a font missing a quarter of one is not a
+        // usable fallback for that script.
+        total > 0 && mapped * 4 >= total * 3
+    };
+
+    let mut seen: Vec<FamilyId> = Vec::new();
+    let mut families: Vec<(FamilyId, Kind, bool, &Arc<Vec<u8>>, u32)> = Vec::new();
+    for (family, data, index) in registered {
+        if seen.contains(family) {
+            continue;
+        }
+        seen.push(*family);
+        let name = collection
+            .family_name(*family)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let kind = if name.contains("mono") || name.contains("courier") || name.contains("code") {
+            Kind::Mono
+        } else if name.contains("serif") && !name.contains("sans") {
+            Kind::Serif
+        } else {
+            Kind::Sans
+        };
+        let latin = covers(data, *index, "AaBbCcXxYyZz0189");
+        families.push((*family, kind, latin, data, *index));
+    }
+
+    // Generic families: fonts of the matching kind first, Latin-capable ones
+    // ahead of single-script fonts, then every other bundled family so a
+    // generic name always resolves to something.
+    let ordered = |want: Kind| -> Vec<FamilyId> {
+        let mut out: Vec<FamilyId> = Vec::new();
+        for pass in 0..4 {
+            for (family, kind, latin, _, _) in &families {
+                let matches_kind = *kind == want;
+                let pick = match pass {
+                    0 => matches_kind && *latin,
+                    1 => !matches_kind && *latin,
+                    2 => matches_kind && !*latin,
+                    _ => !matches_kind && !*latin,
+                };
+                if pick && !out.contains(family) {
+                    out.push(*family);
+                }
+            }
+        }
+        out
+    };
+    let generics: [(GenericFamily, Kind); 13] = [
+        (GenericFamily::Serif, Kind::Serif),
+        (GenericFamily::SansSerif, Kind::Sans),
+        (GenericFamily::Monospace, Kind::Mono),
+        (GenericFamily::Cursive, Kind::Serif),
+        (GenericFamily::Fantasy, Kind::Sans),
+        (GenericFamily::SystemUi, Kind::Sans),
+        (GenericFamily::UiSerif, Kind::Serif),
+        (GenericFamily::UiSansSerif, Kind::Sans),
+        (GenericFamily::UiMonospace, Kind::Mono),
+        (GenericFamily::UiRounded, Kind::Sans),
+        (GenericFamily::Emoji, Kind::Sans),
+        (GenericFamily::Math, Kind::Serif),
+        (GenericFamily::FangSong, Kind::Serif),
+    ];
+    for (generic, kind) in generics {
+        collection.append_generic_families(generic, ordered(kind).into_iter());
+    }
+
+    // Per-script fallback: every bundled family that covers the script's
+    // sample text, sans-serif first.
+    for (script, sample) in Script::all_samples() {
+        let mut list: Vec<FamilyId> = Vec::new();
+        for want in [Kind::Sans, Kind::Serif, Kind::Mono] {
+            for (family, kind, _, data, index) in &families {
+                if *kind == want && covers(data, *index, sample) {
+                    list.push(*family);
+                }
+            }
+        }
+        if !list.is_empty() {
+            collection.append_fallbacks(*script, list.into_iter());
+        }
+    }
 }
 
 /// Apply a sequence of DOM passes to a parsed document.
@@ -2028,6 +2159,66 @@ pub fn element_text(doc: &blitz_dom::BaseDocument, node_id: usize) -> String {
     let mut out = String::new();
     walk(doc, node_id, 0, &mut out);
     out
+}
+
+/// pdfmadness: tell layout how large each `<img>` is.
+///
+/// Blitz learns an image's own size only when it loads the file itself, which this engine
+/// never lets it do for a registered image: the bytes stay in the `AssetBundle` until drawing.
+/// So an `<img>` without both `width` and `height` was laid out as 0 by 0 and nothing was drawn,
+/// and one with a single CSS dimension had no ratio to derive the other from. Record the size
+/// read from the file header (or the parsed SVG) on the element before the first layout; the
+/// pixel data itself is not needed there. Returns how many images were sized.
+pub fn set_image_intrinsic_sizes(
+    doc: &mut HtmlDocument,
+    assets: Option<&crate::asset::AssetBundle>,
+) -> usize {
+    use crate::image::{AssetKind, ImageRender};
+    use blitz_dom::node::{ImageData, RasterImageData, SpecialElementData};
+
+    let Some(bundle) = assets.filter(|b| !b.images.is_empty()) else {
+        return 0;
+    };
+    let mut found: Vec<(usize, ImageData)> = Vec::new();
+    let mut stack = vec![doc.root_node().id];
+    while let Some(node_id) = stack.pop() {
+        let Some(node) = doc.get_node(node_id) else {
+            continue;
+        };
+        stack.extend(node.children.iter().rev());
+        let Some(elem) = node.element_data() else {
+            continue;
+        };
+        if elem.name.local.as_ref() != "img" {
+            continue;
+        }
+        let Some(data) = get_attr(elem, "src").and_then(|src| bundle.get_image(src)) else {
+            continue;
+        };
+        match AssetKind::detect(data) {
+            AssetKind::Raster(format) => {
+                if let Some((w, h)) = ImageRender::decode_dimensions(data, format) {
+                    if w > 0 && h > 0 {
+                        let size = RasterImageData::new(w, h, Arc::new(Vec::new()));
+                        found.push((node_id, ImageData::Raster(size)));
+                    }
+                }
+            }
+            AssetKind::Svg => {
+                if let Some(tree) = crate::svg::registered_svg(data) {
+                    found.push((node_id, ImageData::Svg(Box::new(tree))));
+                }
+            }
+            AssetKind::Unknown => {}
+        }
+    }
+    let count = found.len();
+    for (node_id, image) in found {
+        if let Some(elem) = doc.get_node_mut(node_id).and_then(|n| n.element_data_mut()) {
+            elem.special_data = SpecialElementData::Image(Box::new(image));
+        }
+    }
+    count
 }
 
 /// Extract the parsed `usvg::Tree` from an inline `<svg>` element, if present.
@@ -4299,8 +4490,10 @@ pub fn rewrite_marker_content_url(css: &str) -> String {
             i += 1;
         }
         // i now points just past the closing }
-        let block_end = i - 1; // index of the closing }
-        let declarations: String = chars[block_start..block_end].iter().collect();
+        // pdfmadness: a block that is never closed has no closing brace to leave out. A sheet
+        // ending in `{` made the range end before it started, and the engine stopped.
+        let block_end = if depth == 0 { i - 1 } else { i.min(len) }; // index of the closing }
+        let declarations: String = chars[block_start..block_end.max(block_start)].iter().collect();
 
         // Check if selector contains ::marker
         if !selector.contains("::marker") {
