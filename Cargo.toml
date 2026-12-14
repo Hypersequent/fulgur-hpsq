@@ -1,4 +1,5 @@
 [workspace]
+exclude = ["vendor"]
 resolver = "2"
 members = ["crates/fulgur", "crates/fulgur-blitz", "crates/fulgur-core", "crates/fulgur-cli", "crates/fulgur-ruby", "crates/fulgur-vrt", "crates/fulgur-wasm", "crates/fulgur-wpt", "crates/pyfulgur", "crates/fulgur-raikiri", "crates/fulgur-dev"]
 
@@ -8,3 +9,15 @@ rust-version = "1.89.0"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/fulgur-rs/fulgur"
 homepage = "https://github.com/fulgur-rs/fulgur"
+
+# pdfmadness: the Blitz crates come from our fork (branch hpsq: blitz-dom 0.2.4 with our layout
+# fixes; the other three are unchanged from 0.2.0 but must come from the same source, or two
+# copies of blitz-traits would be linked). stylo_static_prefs is vendored with two preferences
+# switched on: @property and gradient interpolation methods, which Tailwind v4 output needs.
+# It is MPL-2.0: its changed source is this folder.
+[patch.crates-io]
+blitz-dom = { git = "https://github.com/Hypersequent/blitz-hpsq", rev = "ebf08cdccb7c3fde100aea8e72ec00f32134561f" }
+blitz-html = { git = "https://github.com/Hypersequent/blitz-hpsq", rev = "ebf08cdccb7c3fde100aea8e72ec00f32134561f" }
+blitz-traits = { git = "https://github.com/Hypersequent/blitz-hpsq", rev = "ebf08cdccb7c3fde100aea8e72ec00f32134561f" }
+stylo_taffy = { git = "https://github.com/Hypersequent/blitz-hpsq", rev = "ebf08cdccb7c3fde100aea8e72ec00f32134561f" }
+stylo_static_prefs = { path = "vendor/stylo_static_prefs" }
