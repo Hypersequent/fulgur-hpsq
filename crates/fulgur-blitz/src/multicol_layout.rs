@@ -856,9 +856,8 @@ fn layout_self_inline_root_container(
                 .inline_layout_data
                 .as_ref()
                 .expect("Case A predicate guarantees inline_layout_data");
-            crate::blitz_adapter::parley_line_heights(&text_layout.layout)
-                .iter()
-                .sum::<f32>()
+            // pdfmadness: this fallback can contain vertically aligned boxes.
+            text_layout.lines().map(|(_, m)| m.line_height).sum::<f32>()
         };
         // Single column-group covering column 0; `paragraph_splits`
         // empty so the convert pass skips this container.

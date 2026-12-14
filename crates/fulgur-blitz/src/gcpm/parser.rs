@@ -42,6 +42,39 @@ struct GcpmSheetParser<'a> {
     static_content_mappings: &'a mut Vec<StaticContentMapping>,
     page_settings: &'a mut Vec<PageSettingsRule>,
     bookmark_mappings: &'a mut Vec<BookmarkMapping>,
+    /// pdfmadness: depth inside `@media print`, `@supports` and `@layer`
+    /// blocks. Only `@page` rules are read there; style rules are left alone.
+    group_depth: usize,
+}
+
+/// pdfmadness: prelude of a sheet-level at-rule.
+enum SheetAtPrelude {
+    /// `@page`, with its optional selector such as `:first`.
+    Page(Option<String>),
+    /// A conditional group rule that applies when printing; its block is
+    /// scanned for `@page` rules.
+    Group,
+}
+
+/// pdfmadness: whether a media query list applies to print output. Media
+/// features are not evaluated: only the media type decides.
+pub(crate) fn media_query_matches_print(prelude: &str) -> bool {
+    prelude.split(',').any(|query| {
+        let lower = query.trim().to_ascii_lowercase();
+        let mut words = lower
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .filter(|w| !w.is_empty());
+        let mut first = words.next().unwrap_or("");
+        if lower.starts_with('(') {
+            return true; // features only, any media type
+        }
+        let negated = first == "not";
+        if negated || first == "only" {
+            first = words.next().unwrap_or("");
+        }
+        let matches = first == "print" || first == "all";
+        matches != negated
+    })
 }
 
 /// Describes a region in the original CSS to edit when building `cleaned_css`.
@@ -57,7 +90,7 @@ enum CssEdit {
 }
 
 impl<'i, 'a> AtRuleParser<'i> for GcpmSheetParser<'a> {
-    type Prelude = Option<String>; // page selector
+    type Prelude = SheetAtPrelude;
     type AtRule = TopLevelItem;
     type Error = ();
 
@@ -66,6 +99,17 @@ impl<'i, 'a> AtRuleParser<'i> for GcpmSheetParser<'a> {
         name: CowRcStr<'i>,
         input: &mut Parser<'i, 't>,
     ) -> Result<Self::Prelude, ParseError<'i, ()>> {
+        // pdfmadness: `@page` inside `@media print { … }` (and inside
+        // `@supports` / `@layer` blocks) counts too.
+        let is_media = name.eq_ignore_ascii_case("media");
+        if is_media || name.eq_ignore_ascii_case("supports") || name.eq_ignore_ascii_case("layer") {
+            let start = input.position();
+            while input.next().is_ok() {}
+            if is_media && !media_query_matches_print(input.slice_from(start)) {
+                return Err(input.new_error(BasicParseErrorKind::AtRuleInvalid(name)));
+            }
+            return Ok(SheetAtPrelude::Group);
+        }
         if !name.eq_ignore_ascii_case("page") {
             return Err(input.new_error(BasicParseErrorKind::AtRuleInvalid(name)));
         }
@@ -79,15 +123,26 @@ impl<'i, 'a> AtRuleParser<'i> for GcpmSheetParser<'a> {
             })
             .ok();
 
-        Ok(page_selector)
+        Ok(SheetAtPrelude::Page(page_selector))
     }
 
     fn parse_block<'t>(
         &mut self,
-        page_selector: Self::Prelude,
+        prelude: Self::Prelude,
         start: &cssparser::ParserState,
         input: &mut Parser<'i, 't>,
     ) -> Result<Self::AtRule, ParseError<'i, ()>> {
+        let page_selector = match prelude {
+            SheetAtPrelude::Page(selector) => selector,
+            SheetAtPrelude::Group => {
+                self.group_depth += 1;
+                for item in StyleSheetParser::new(input, self) {
+                    let _ = item;
+                }
+                self.group_depth -= 1;
+                return Ok(TopLevelItem::StyleRule);
+            }
+        };
         let mut boxes = Vec::new();
         let mut size = None;
         let mut margin = PartialMargin::default();
@@ -129,6 +184,11 @@ impl<'i, 'a> QualifiedRuleParser<'i> for GcpmSheetParser<'a> {
         &mut self,
         input: &mut Parser<'i, 't>,
     ) -> Result<Self::Prelude, ParseError<'i, ()>> {
+        // pdfmadness: inside a group rule only `@page` is read.
+        if self.group_depth > 0 {
+            while input.next_including_whitespace().is_ok() {}
+            return Ok(None);
+        }
         // Skip leading whitespace
         let first = loop {
             match input.next_including_whitespace()?.clone() {
@@ -1342,6 +1402,7 @@ pub fn parse_gcpm(css: &str) -> GcpmContext {
             static_content_mappings: &mut static_content_mappings,
             page_settings: &mut page_settings,
             bookmark_mappings: &mut bookmark_mappings,
+            group_depth: 0,
         };
 
         let iter = StyleSheetParser::new(&mut input, &mut parser);

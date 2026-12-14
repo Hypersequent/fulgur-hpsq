@@ -481,6 +481,7 @@ fn parse_break_after_value<'i>(
     let ident = input.expect_ident()?.clone();
     match ident.as_ref().to_ascii_lowercase().as_str() {
         "always" | "page" | "left" | "right" | "recto" | "verso" => Ok(BreakAfter::Page),
+        "avoid" | "avoid-page" => Ok(BreakAfter::Avoid), // pdfmadness
         "auto" => Ok(BreakAfter::Auto),
         _ => Err(input.new_error(BasicParseErrorKind::QualifiedRuleInvalid)),
     }
@@ -492,6 +493,7 @@ fn parse_break_before_value<'i>(
     let ident = input.expect_ident()?.clone();
     match ident.as_ref().to_ascii_lowercase().as_str() {
         "always" | "page" | "left" | "right" | "recto" | "verso" => Ok(BreakBefore::Page),
+        "avoid" | "avoid-page" => Ok(BreakBefore::Avoid), // pdfmadness
         "auto" => Ok(BreakBefore::Auto),
         _ => Err(input.new_error(BasicParseErrorKind::QualifiedRuleInvalid)),
     }
@@ -932,12 +934,8 @@ fn previous_element_sibling<'a>(
 // Stylesheet parser
 // ---------------------------------------------------------------------------
 
-/// Parse a top-level CSS source into [`StyleRule`]s. `@`-rules are skipped
-/// entirely (returning `Err` from `parse_prelude` — cssparser's
-/// `StyleSheetParser` then consumes and discards the block without calling
-/// `parse_block`). Qualified rules whose prelude contains an unsupported
-/// selector are dropped. Empty property blocks are kept out of the result
-/// to save memory.
+/// pdfmadness: collect supported rules in source order, including print
+/// media, layer and supports blocks. Skip unsupported selectors and at-rules.
 pub(crate) fn parse_stylesheet(source: &str) -> Vec<StyleRule> {
     let mut rules = Vec::new();
     let mut input = ParserInput::new(source);
@@ -960,15 +958,41 @@ impl<'i, 'a> AtRuleParser<'i> for SheetParser<'a> {
     type AtRule = ();
     type Error = ();
 
+    // pdfmadness: the rules inside `@media` (when it applies to print), `@supports` and
+    // `@layer` blocks are read like top-level ones. They used to be skipped, which lost every
+    // break property a print stylesheet or Tailwind (all utilities sit in `@layer utilities`)
+    // declares. Other at-rules still end at the prelude and their block is discarded.
     fn parse_prelude<'t>(
         &mut self,
         name: CowRcStr<'i>,
         input: &mut Parser<'i, 't>,
     ) -> Result<Self::Prelude, ParseError<'i, ()>> {
-        // Terminate every at-rule at the prelude — `StyleSheetParser` will
-        // then skip the associated block. GCPM's parser takes `@page` but
-        // we are strictly after qualified rules.
-        Err(input.new_error(BasicParseErrorKind::AtRuleInvalid(name)))
+        let start = input.position();
+        while input.next_including_whitespace().is_ok() {}
+        let prelude = input.slice_from(start);
+        let holds_rules = match name.to_ascii_lowercase().as_str() {
+            "media" => crate::gcpm::parser::media_query_matches_print(prelude),
+            "supports" | "layer" => true,
+            _ => false,
+        };
+        if holds_rules {
+            Ok(())
+        } else {
+            Err(input.new_error(BasicParseErrorKind::AtRuleInvalid(name)))
+        }
+    }
+
+    fn parse_block<'t>(
+        &mut self,
+        _prelude: Self::Prelude,
+        _start: &cssparser::ParserState,
+        input: &mut Parser<'i, 't>,
+    ) -> Result<Self::AtRule, ParseError<'i, ()>> {
+        let iter = StyleSheetParser::new(input, self);
+        for item in iter {
+            let _ = item;
+        }
+        Ok(())
     }
 }
 
@@ -1514,16 +1538,21 @@ mod tests {
     }
 
     #[test]
-    fn stylesheet_skips_at_rules() {
+    fn stylesheet_keeps_print_rules_and_skips_screen_rules() {
+        // pdfmadness: print and layer blocks participate in the break cascade.
         let css = r#"
-            @media print { .mc { column-rule: 1pt solid red; } }
+            @media print { @layer utilities {
+                .mc { column-rule: 1pt solid red; break-after: avoid; break-before: avoid-page; }
+            } }
+            @media screen { .mc { break-before: page; } }
             .mc { column-fill: auto; }
         "#;
         let rules = parse_stylesheet(css);
-        // The `@media` block is skipped entirely — only the bare `.mc`
-        // rule remains.
-        assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0].props.fill, Some(ColumnFill::Auto));
+        assert_eq!(rules.len(), 2);
+        assert!(rules[0].props.rule.is_some());
+        assert_eq!(rules[0].props.break_after, Some(BreakAfter::Avoid));
+        assert_eq!(rules[0].props.break_before, Some(BreakBefore::Avoid));
+        assert_eq!(rules[1].props.fill, Some(ColumnFill::Auto));
     }
 
     #[test]

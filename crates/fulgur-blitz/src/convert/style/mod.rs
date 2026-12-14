@@ -8,6 +8,7 @@ mod box_metrics;
 mod opacity;
 mod overflow;
 mod shadow;
+mod table_rows;
 
 pub(super) use opacity::extract_opacity_visible;
 
@@ -54,6 +55,9 @@ pub(super) fn extract_block_style(node: &Node, assets: Option<&AssetBundle>) -> 
         // populated. VRT golden bytes depend on this ordering.
         background::apply_to(&mut style, &ctx);
     }
+
+    // pdfmadness: backgrounds and borders of the cell's row and row group.
+    table_rows::apply_to(&mut style, node);
 
     style
 }

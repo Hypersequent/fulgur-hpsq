@@ -904,11 +904,16 @@ pub fn draw_shaped_lines(
                     if let Some(ctx) = inline_box_ctx
                         && let Some(content_id) = ib.node_id
                         && let Some(content_geom) = ctx.geometry.get(&content_id)
+                        // pdfmadness: the line that holds the box decides the page. Pagination can
+                        // file the box itself under the next page when a break falls right below
+                        // its line; without the fallback the box was then drawn on neither page.
                         && let Some(content_frag) = content_geom
                             .fragments
                             .iter()
                             .find(|f| f.page_index == ctx.page_index)
+                            .or_else(|| content_geom.fragments.first())
                     {
+                        let box_page = content_frag.page_index;
                         // Dispatch the inline-box content via the standard
                         // wrapping helpers (transform / clip / opacity) so
                         // CSS `transform`, `overflow:hidden`, and fractional
@@ -949,7 +954,7 @@ pub fn draw_shaped_lines(
                                 ctx.geometry,
                                 ctx.margin_left_pt,
                                 ctx.margin_top_pt,
-                                ctx.page_index,
+                                box_page,
                                 &ctx.drawables.inline_box_subtree_descendants,
                             );
                             canvas.surface.pop();

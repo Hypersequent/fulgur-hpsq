@@ -63,9 +63,9 @@ pub(super) fn apply_to(style: &mut BlockStyle, ctx: &StyleContext<'_>) {
                             ))
                         }
                         AssetKind::Svg => {
-                            let opts = crate::svg::sandboxed_options();
-                            match usvg::Tree::from_data(data, &opts) {
-                                Ok(tree) => {
+                            // pdfmadness: use the same bounded SVGZ path as <img>.
+                            match crate::svg::registered_svg(data) {
+                                Some(tree) => {
                                     let svg_size = tree.size();
                                     Some((
                                         BgImageContent::Svg {
@@ -75,8 +75,8 @@ pub(super) fn apply_to(style: &mut BlockStyle, ctx: &StyleContext<'_>) {
                                         svg_size.height(),
                                     ))
                                 }
-                                Err(e) => {
-                                    log::warn!("failed to parse SVG background-image '{src}': {e}");
+                                None => {
+                                    log::warn!("failed to parse SVG background-image '{src}'");
                                     None
                                 }
                             }

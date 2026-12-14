@@ -881,7 +881,8 @@ fn shape_paragraph_glyph_runs(
     ctx: &mut ConvertContext<'_>,
 ) -> Vec<ShapedLine> {
     let mut shaped_lines = Vec::new();
-    for line in parley_layout.lines() {
+    // pdfmadness: skip Parley's trailing cursor line, as in layout.
+    for line in blitz_dom::node::TextLayout::content_lines(parley_layout) {
         let metrics = line.metrics();
         let mut items = Vec::new();
         let mut prev_run_key = usize::MAX;

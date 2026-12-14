@@ -27,6 +27,22 @@ pub(crate) fn sandboxed_options() -> usvg::Options<'static> {
     }
 }
 
+/// pdfmadness: registered pictures share the SVGZ limit, sandbox and inline font database.
+pub(crate) fn registered_svg(data: &[u8]) -> Option<usvg::Tree> {
+    let sanitized;
+    let source = match sanitize_svg_payload(data) {
+        SvgPayload::Unchanged => data,
+        SvgPayload::Sanitized(bytes) => {
+            sanitized = bytes;
+            &sanitized
+        }
+        SvgPayload::Rejected => return None,
+    };
+    let mut options = sandboxed_options();
+    options.fontdb = blitz_dom::util::svg_fontdb();
+    usvg::Tree::from_data(source, &options).ok()
+}
+
 /// An inline `<svg>` element rendered as vector graphics.
 #[derive(Clone)]
 pub struct SvgRender {

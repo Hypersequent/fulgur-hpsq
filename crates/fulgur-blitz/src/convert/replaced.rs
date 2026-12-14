@@ -23,7 +23,9 @@ pub(super) fn try_convert(
         if tag == "img" && convert_image(ctx, node, ctx.assets, out) {
             return true;
         }
-        if tag == "svg" && convert_svg(ctx, node, ctx.assets, out) {
+        // pdfmadness: an `<img>` whose source is an SVG carries the parsed picture (put there
+        // by `set_image_intrinsic_sizes`) and is drawn like an inline `<svg>`.
+        if matches!(tag, "img" | "svg") && convert_svg(ctx, node, ctx.assets, out) {
             return true;
         }
     }
