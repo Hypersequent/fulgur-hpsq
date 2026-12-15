@@ -6412,14 +6412,13 @@ body{{background-size:0.001px 0.001px;background-repeat:repeat;height:1130px;
 /// rect.
 ///
 /// This test pushes a body `<a>` far past the content-area bottom via
-/// `margin-top` so the anchor's Y coordinate lands inside the bottom
+/// fixed positioning so the anchor's Y coordinate lands inside the bottom
 /// margin strip. The rendered PDF must contain zero link annotations
 /// whose rect intersects that strip.
 #[test]
 fn body_link_positioned_into_bottom_margin_strip_is_dropped() {
-    // A4 with 60pt top/bottom margins. Content-area bottom (Y-up) is
-    // 782 → 842 (60pt strip). The `.push` anchor gets margin-top: 750pt,
-    // sending its Y-up rect below 782 (into the bottom-margin strip).
+    // pdfmadness: a 750pt in-flow margin now pushes the link to page 2.
+    // Place it 750pt below the content top, 28pt into the bottom margin.
     let html = r#"<!doctype html><html><head><style>
 @page {
   size: A4;
@@ -6427,7 +6426,7 @@ fn body_link_positioned_into_bottom_margin_strip_is_dropped() {
   @bottom-center { content: "Page footer"; }
 }
 body { margin: 0; padding: 0; }
-a { display: block; margin-top: 750pt; font-size: 12pt; }
+a { position: fixed; top: 750pt; left: 0; font-size: 12pt; }
 </style></head><body>
 <a href="https://example.com/target">body link</a>
 </body></html>"#;
@@ -6494,14 +6493,12 @@ body { margin: 0; padding: 20pt; font-size: 12pt; }
 /// visible but unclickable.
 #[test]
 fn body_link_in_margin_area_is_preserved_when_no_margin_box_paints() {
-    // Same `margin-top: 750pt` shape as the security regression test,
-    // but with no `@page` margin box: the anchor's rect lands in the
-    // bottom-margin strip yet the annotation must survive because
-    // nothing paints on top of it.
+    // pdfmadness: use the same out-of-flow placement as the clipping
+    // test so the link still lands in the bottom margin on page 1.
     let html = r#"<!doctype html><html><head><style>
 @page { size: A4; margin: 60pt 40pt 60pt 40pt; }
 body { margin: 0; padding: 0; }
-a { display: block; margin-top: 750pt; font-size: 12pt; }
+a { position: fixed; top: 750pt; left: 0; font-size: 12pt; }
 </style></head><body>
 <a href="https://example.com/target">body-drawn footer link</a>
 </body></html>"#;

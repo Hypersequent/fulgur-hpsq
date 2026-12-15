@@ -1,9 +1,5 @@
-//! FAILING tests (pre-implementation): `<link rel="stylesheet" media="...">`
-//! must honour the media query. Until `LinkMediaRewritePass` lands,
-//! blitz-dom 0.2.4's CssHandler hardcodes `MediaList::empty()` and media-restricted
-//! linked stylesheets are applied unconditionally — so
-//! `link_media_print_does_not_apply_on_screen` fails today and passes
-//! after Task 6 wires the rewrite in.
+//! pdfmadness: the Blitz fork selects print media. Exercise both matching
+//! and excluded stylesheets through LinkMediaRewritePass.
 
 use std::fs;
 use std::path::Path;
@@ -50,16 +46,16 @@ fn render_contains_red(html: &str, base: &Path) -> Option<bool> {
 }
 
 #[test]
-fn link_media_print_does_not_apply_on_screen() {
+fn link_media_screen_does_not_apply_on_print() {
     let dir = tempdir().unwrap();
     let root = dir.path();
 
-    fs::write(root.join("print.css"), "body { background: red; }\n").unwrap();
+    fs::write(root.join("screen.css"), "body { background: red; }\n").unwrap();
 
     let html = r#"
         <!DOCTYPE html>
         <html><head>
-            <link rel="stylesheet" href="print.css" media="print">
+            <link rel="stylesheet" href="screen.css" media="screen">
         </head><body>
             <p style="color:black">hello</p>
         </body></html>
@@ -71,7 +67,7 @@ fn link_media_print_does_not_apply_on_screen() {
     };
     assert!(
         !result,
-        "print.css must not be applied during screen rendering"
+        "screen.css must not be applied during print rendering"
     );
 }
 
@@ -101,14 +97,14 @@ fn link_without_media_still_applies() {
     );
 }
 
-/// Rewrite-path liveness: fulgur renders with `media=screen`, so a
-/// `<link media=screen>` triggers the LinkMediaRewrite pipeline AND
+/// Rewrite-path liveness: fulgur renders with `media=print`, so a
+/// `<link media=print>` triggers the LinkMediaRewrite pipeline AND
 /// should still end up applying its rules. If the synthetic
-/// `<style>@import url() screen;</style>` is never registered with
+/// `<style>@import url() print;</style>` is never registered with
 /// Stylo, the red background would be silently dropped even though
 /// the media query matches. This test catches that regression.
 #[test]
-fn link_media_matching_screen_still_loads_via_rewrite() {
+fn link_media_matching_print_still_loads_via_rewrite() {
     let dir = tempdir().unwrap();
     let root = dir.path();
 
@@ -117,7 +113,7 @@ fn link_media_matching_screen_still_loads_via_rewrite() {
     let html = r#"
         <!DOCTYPE html>
         <html><head>
-            <link rel="stylesheet" href="matching.css" media="screen">
+            <link rel="stylesheet" href="matching.css" media="print">
         </head><body>
             <p>hello</p>
         </body></html>
@@ -129,7 +125,7 @@ fn link_media_matching_screen_still_loads_via_rewrite() {
     };
     assert!(
         result,
-        "media=screen matches fulgur's screen device; rewritten stylesheet must still apply"
+        "media=print matches fulgur's print device; rewritten stylesheet must still apply"
     );
 }
 
@@ -211,17 +207,17 @@ fn link_media_print_does_not_duplicate_gcpm_context() {
 }
 
 #[test]
-fn link_media_print_nested_import_also_excluded_on_screen() {
+fn link_media_screen_nested_import_also_excluded_on_print() {
     let dir = tempdir().unwrap();
     let root = dir.path();
 
     fs::write(root.join("leaf.css"), "body { background: red; }\n").unwrap();
-    fs::write(root.join("print.css"), "@import url(\"leaf.css\");\n").unwrap();
+    fs::write(root.join("screen.css"), "@import url(\"leaf.css\");\n").unwrap();
 
     let html = r#"
         <!DOCTYPE html>
         <html><head>
-            <link rel="stylesheet" href="print.css" media="print">
+            <link rel="stylesheet" href="screen.css" media="screen">
         </head><body>
             <p>hello</p>
         </body></html>
@@ -233,6 +229,6 @@ fn link_media_print_nested_import_also_excluded_on_screen() {
     };
     assert!(
         !result,
-        "nested @import under a print-only <link> must also be excluded on screen"
+        "nested @import under a screen-only <link> must also be excluded on print"
     );
 }
