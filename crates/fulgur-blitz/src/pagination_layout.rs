@@ -3516,7 +3516,6 @@ fn fragment_block_subtree_inner(
                 .as_ref()
                 .is_some_and(|rs| rs.started_on_occupied_strip && rs.start_page == page_index);
             let pre_recursion_page = page_index;
-            let pre_recursion_cursor_y = cursor_y;
             // fulgur-u0p0: enter recursion from `child_page_y` (the rebased
             // page-local y of THIS child) instead of the parent's running
             // `cursor_y`. For block flow, `child_page_y == cursor_y` after
@@ -3659,9 +3658,12 @@ fn fragment_block_subtree_inner(
                     {
                         occupied_page_extent
                     } else {
-                        let logical_height =
-                            (pre_recursion_cursor_y + child_h - page_start_y).max(0.0);
-                        logical_height.max((page_height_px - page_start_y).max(0.0))
+                        // pdfmadness: the rest of the page and no more, as on the pages in between
+                        // (below) and as for a child split line by line (`first_height`). This was
+                        // the child's whole height, left for the renderer to clip, but the renderer
+                        // clips at the paper's edge: the side borders of a box holding a table that
+                        // continues overleaf ran through the bottom margin, across the footer.
+                        (page_height_px - page_start_y).max(0.0)
                     };
                     if prev_height > 0.0 {
                         let should_emit = row_state
@@ -5813,6 +5815,27 @@ mod tests {
                     (page, y, h)
                 );
             }
+        }
+    }
+
+    // pdfmadness: a box around a table that continues overleaf ends where the page ends. Its
+    // first slice was as tall as the whole table, and the renderer clips at the paper's edge
+    // only, so the side borders ran through the bottom margin and the footer.
+    #[test]
+    fn box_around_split_table_ends_at_page_end() {
+        let rows = r#"<tr><td style="height:30px; padding:0"></td></tr>"#.repeat(12);
+        let html = format!(
+            r#"<body style="margin:0"><div style="height:40px"></div>
+            <div id="box" style="border:1px solid"><table style="border-collapse:collapse; width:100%">{rows}</table></div>"#
+        );
+        let mut doc = parse(&html, 400.0);
+        let geom = run_pass(&mut doc, 200.0);
+        let frags = &geom[&find_by_id(&doc, "box").unwrap()].fragments;
+        assert!(frags.len() >= 2, "{frags:?}");
+        assert_eq!((frags[0].page_index, frags[0].y.to_f32()), (0, 40.0));
+        for f in frags {
+            let bottom = f.y.to_f32() + f.height.to_f32();
+            assert!(bottom <= 200.0, "page {} ends at {bottom}", f.page_index);
         }
     }
 
