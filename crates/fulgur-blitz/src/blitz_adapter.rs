@@ -2568,13 +2568,27 @@ impl DomPass for CaptionRestructurePass {
             // so the caption keeps source order (before the table) — hence the
             // gate on `force_block`.
             let on_bottom = force_block && caption_side_is_bottom(doc, caption_id);
+            // pdfmadness: Blitz now honours fit-content. A percentage table inside
+            // a shrink-wrapped block would resolve against its intrinsic width
+            // instead of the original containing block. Keep that basis intact.
+            let relative_width = doc
+                .get_node(table_id)
+                .and_then(|node| node.primary_styles())
+                .is_some_and(|style| {
+                    matches!(style.clone_width(), ::style::values::computed::Size::LengthPercentage(lp) if lp.0.has_percentage())
+                });
             let mut mutator = doc.mutate();
             let wrapper_id = mutator.create_element(make_qual_name("div"), vec![]);
             // `fit-content` keeps the wrapper at the table's width when the
             // caption is narrower; a wider caption clamps to the available
             // (page) width and wraps.
             mutator.set_style_property(wrapper_id, "display", "block");
-            mutator.set_style_property(wrapper_id, "width", "fit-content");
+            let width = if relative_width {
+                "100%"
+            } else {
+                "fit-content"
+            };
+            mutator.set_style_property(wrapper_id, "width", width);
             // Override the UA `display: table-caption` so the moved caption
             // is a plain block (otherwise Stylo wraps it in an anonymous
             // table box again).
@@ -2738,6 +2752,27 @@ mod caption_restructure_tests {
             collect_caption_tables(&doc).is_empty(),
             "caption nested past MAX_DOM_DEPTH must not be collected"
         );
+    }
+
+    // pdfmadness: a caption must not change the basis of a percentage
+    // width, nor force an explicitly narrow table to fill the container.
+    #[test]
+    fn caption_preserves_table_width() {
+        for (width, expected) in [("100%", 400.0), ("50%", 200.0), ("80px", 80.0)] {
+            let mut doc = parse(
+                &format!(
+                    r#"<style>body {{ margin:0 }} table {{ width:{width} }}</style>
+                       <table><caption>C</caption><tr><td>x</td></tr></table>"#
+                ),
+                400.0,
+                &[],
+            );
+            let (id, _) = collect_caption_tables(&doc)[0];
+            CaptionRestructurePass.apply(&mut doc, &PassContext { font_data: &[] });
+            resolve(&mut doc);
+            let actual = doc.get_node(id).unwrap().final_layout.size.width;
+            assert!((actual - expected).abs() < 1.0, "{width}: {actual}");
+        }
     }
 
     #[test]
