@@ -1248,10 +1248,18 @@ fn expand_repeating_stops(stops: Vec<(f32, [u8; 4])>) -> Option<Vec<(f32, [u8; 4
     // 同位置で隣接する周期境界の color が違う場合 (e.g. period 末尾 blue →
     // 次周期先頭 red) は hard stop として出力に残し、renormalize の線形補間
     // (`p0 == p1` 時は後者の色を採用) と整合する。
+    //
+    // pdfmadness: `p_last + k*period` and `p_first + (k+1)*period` are the same point, but in f32 the
+    // second can come out one step below the first (0.35000002 then 0.35). The offsets become the
+    // /Bounds of a PDF stitching function, which have to be in increasing order: MuPDF refuses the
+    // shading and draws nothing, Poppler happens to accept it. Never step back.
+    let mut floor = f32::NEG_INFINITY;
     for k in -backward..=forward {
         let shift = (k as f32) * period;
         for &(p, rgba) in &stops {
-            out.push((p + shift, rgba));
+            let pos = (p + shift).max(floor);
+            floor = pos;
+            out.push((pos, rgba));
         }
     }
 
@@ -4137,6 +4145,36 @@ mod resolve_gradient_stops_tests {
             // krilla::paint::Stop にコンポーネントアクセスがないので
             // RGB は output 個数だけ確認 (色の検証は VRT 側で行う)
             let _ = ec;
+        }
+    }
+
+    /// pdfmadness: striped bars (`repeating-linear-gradient(90deg, red 0 4px, blue 4px 10px)` on 200px,
+    /// and a 135deg one with 2px and 5px on a diagonal) gave offsets that stepped back by one f32 step at
+    /// a period boundary. They become the /Bounds of a PDF stitching function and must never decrease.
+    #[test]
+    fn repeating_offsets_never_decrease() {
+        for (line, a, b) in [
+            (200.0_f32, 4.0_f32, 10.0_f32),
+            (147.07821, 2.0, 5.0),
+            (333.0, 1.0, 3.0),
+        ] {
+            let stops = vec![
+                stop(px(0.0), [255, 0, 0, 255]),
+                stop(px(a), [255, 0, 0, 255]),
+                stop(px(a), [0, 0, 255, 255]),
+                stop(px(b), [0, 0, 255, 255]),
+            ];
+            let out = resolve_gradient_stops(&stops, line.as_px(), true).unwrap();
+            let got = offsets(&out);
+            assert!(got.len() > 8, "line {line}: {got:?}");
+            for pair in got.windows(2) {
+                assert!(
+                    pair[0] <= pair[1],
+                    "line {line}: {} then {} in {got:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
         }
     }
 
