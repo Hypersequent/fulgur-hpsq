@@ -177,12 +177,12 @@ fn repeated_table_header_renders_with_clip_link_and_tags() {
     }
 }
 
-/// Nested table whose header does not fit the remaining outer strip
-/// records a zero-height fragment on page 0. Without a paint guard,
-/// `table_box_size` falls back to the full layout box and the inner
-/// table's red frame leaks as a sliver on that page.
+/// pdfmadness: the inner table now moves before recording any fragment.
+/// Also exercise the paint guard directly with upstream's empty slice.
 #[test]
 fn nested_oversized_inner_table_does_not_paint_zero_height_frame() {
+    use fulgur::units::F32Units;
+
     let html = r#"<!doctype html>
 <html><head><style>
   html, body { margin: 0; padding: 0; }
@@ -215,7 +215,7 @@ fn nested_oversized_inner_table_does_not_paint_zero_height_frame() {
     let pages = document.get_pages();
     assert!(pages.len() >= 2, "inner table must continue past page 1");
 
-    let layout = engine.layout(html).expect("layout should succeed");
+    let mut layout = engine.layout(html).expect("layout should succeed");
     let inner_id = layout
         .drawables
         .tables
@@ -225,33 +225,44 @@ fn nested_oversized_inner_table_does_not_paint_zero_height_frame() {
         .expect("inner table drawable");
     let inner_geom = layout
         .geometry
-        .get(&inner_id)
+        .get_mut(&inner_id)
         .expect("inner table geometry");
-    assert!(
-        inner_geom.is_split(),
-        "inner table must be split so the zero-height page-0 slice hits the leak path"
+    // pdfmadness: 60px lead + 20px outer band leave only 20px.
+    // FreshPage retries the 80px header under the next outer band.
+    assert!(inner_geom.is_split());
+    let first = &inner_geom.fragments[0];
+    assert_eq!(
+        (first.page_index, first.y.to_f32(), first.height.to_f32()),
+        (1, 20.0, 80.0)
     );
-    let page0: Vec<_> = inner_geom
-        .fragments
-        .iter()
-        .filter(|fragment| fragment.page_index == 0)
-        .collect();
-    assert!(
-        !page0.is_empty(),
-        "inner table must record a page-0 fragment: {:?}",
-        inner_geom.fragments
-    );
-    assert!(
-        page0
-            .iter()
-            .all(|fragment| fragment.height <= fulgur::units::Px::ZERO),
-        "page-0 inner fragments must be zero-height: {page0:?}"
-    );
+    assert_eq!(count_red_ops_on_page(&pdf, 1), 0);
 
+    // Keep the original regression covered even though the paginator
+    // no longer produces this zero-height fragment for this fixture.
+    let mut empty = first.clone();
+    empty.page_index = 0;
+    empty.y = 80.0_f32.as_px();
+    empty.height = fulgur::units::Px::ZERO;
+    inner_geom.fragments.insert(0, empty);
+    let pdf = fulgur::render::render_v2(
+        engine.config(),
+        &layout.geometry,
+        &layout.drawables,
+        &Default::default(),
+        &Default::default(),
+        &[],
+        true,
+        &Default::default(),
+        None,
+        Default::default(),
+        None,
+        &Default::default(),
+    )
+    .expect("render with empty fragment");
     assert_eq!(
         count_red_ops_on_page(&pdf, 1),
         0,
-        "zero-height nested-table fragment must not paint its outer frame on page 1"
+        "empty slice leaked the table frame"
     );
     let later_red: usize = pages
         .keys()

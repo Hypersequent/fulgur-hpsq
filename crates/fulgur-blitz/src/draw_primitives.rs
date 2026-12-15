@@ -1114,6 +1114,20 @@ pub(crate) fn append_rounded_rect_subpath(
     h: f32,
     radii: &[[f32; 2]; 4],
 ) {
+    append_rounded_edges(pb, x, y, w, h, radii, [true, true]);
+}
+
+// pdfmadness: open edges at page breaks must not turn the opposite
+// corners square. Both radii on an open edge are zero.
+fn append_rounded_edges(
+    pb: &mut krilla::geom::PathBuilder,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radii: &[[f32; 2]; 4],
+    [top, bottom]: [bool; 2],
+) {
     // Bézier approximation constant for quarter circle
     const KAPPA: f32 = 0.552_284_8;
 
@@ -1139,11 +1153,13 @@ pub(crate) fn append_rounded_rect_subpath(
         [radii[3][0] * f, radii[3][1] * f],
     ];
 
-    // Start at top-left corner (after radius)
-    pb.move_to(x + r[0][0], y);
-
     // Top edge → top-right corner
-    pb.line_to(x + w - r[1][0], y);
+    if top {
+        pb.move_to(x + r[0][0], y);
+        pb.line_to(x + w - r[1][0], y);
+    } else {
+        pb.move_to(x + w, y);
+    }
     if r[1][0] > 0.0 || r[1][1] > 0.0 {
         pb.cubic_to(
             x + w - r[1][0] * (1.0 - KAPPA),
@@ -1169,7 +1185,11 @@ pub(crate) fn append_rounded_rect_subpath(
     }
 
     // Bottom edge → bottom-left corner
-    pb.line_to(x + r[3][0], y + h);
+    if bottom {
+        pb.line_to(x + r[3][0], y + h);
+    } else {
+        pb.move_to(x, y + h);
+    }
     if r[3][0] > 0.0 || r[3][1] > 0.0 {
         pb.cubic_to(
             x + r[3][0] * (1.0 - KAPPA),
@@ -1194,7 +1214,9 @@ pub(crate) fn append_rounded_rect_subpath(
         );
     }
 
-    pb.close();
+    if top && bottom {
+        pb.close();
+    }
 }
 
 /// Build a clip path for `overflow` based on the padding box.
@@ -1595,33 +1617,43 @@ pub(crate) fn draw_block_border(
 
     let uniform_width = bt == br && br == bb && bb == bl;
     let uniform_style = st == sr && sr == sb && sb == sl;
+    // pdfmadness: a sliced, otherwise uniform frame can have an open end.
+    let square = [crate::units::Pt::ZERO; 2];
+    let open_end = br == bl
+        && br > 0.0
+        && ((bt == 0.0 && bb == br && style.border_radii[..2] == [square; 2])
+            || (bb == 0.0 && bt == br && style.border_radii[2..] == [square; 2]));
     if style.has_radius()
-        && uniform_width
+        && (uniform_width || open_end)
         && uniform_style
         && uniform_color
         && st != BorderStyleValue::None
     {
-        let inset = bt / 2.0;
+        let inset = br / 2.0;
         let inset_radii = style.border_radii.map(|[rx, ry]| {
             [
                 (rx.to_f32() - inset).max(0.0),
                 (ry.to_f32() - inset).max(0.0),
             ]
         });
-        if let Some(path) = build_rounded_rect_path(
+        let mut pb = krilla::geom::PathBuilder::new();
+        append_rounded_edges(
+            &mut pb,
             x + inset,
-            y + inset,
+            y + bt / 2.0,
             w - inset * 2.0,
-            h - inset * 2.0,
+            h - (bt + bb) / 2.0,
             &inset_radii,
-        ) {
+            [bt > 0.0, bb > 0.0],
+        );
+        if let Some(path) = pb.finish() {
             let base = krilla::paint::Stroke {
                 paint: krilla::color::rgb::Color::new(bc[0], bc[1], bc[2]).into(),
-                width: bt,
+                width: br,
                 opacity: alpha_to_opacity(bc[3]),
                 ..Default::default()
             };
-            if let Some(styled) = apply_border_style(base, st, bt) {
+            if let Some(styled) = apply_border_style(base, st, br) {
                 canvas.surface.set_fill(None);
                 canvas.surface.set_stroke(Some(styled));
                 canvas.surface.draw_path(&path);
