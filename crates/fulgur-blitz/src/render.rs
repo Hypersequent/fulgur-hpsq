@@ -1188,7 +1188,14 @@ pub(crate) fn dispatch_fragment(
             }
             return;
         }
-        draw_block_v2(canvas, block, x_pt, y_pt, frag, is_split);
+        draw_block_v2(
+            canvas,
+            block,
+            x_pt,
+            y_pt,
+            frag,
+            is_split.then_some(geom.fragments.as_slice()),
+        );
     }
     if let Some(img) = drawables.images.get(&node_id) {
         draw_image_v2(canvas, img, x_pt, y_pt);
@@ -1861,13 +1868,13 @@ fn draw_under_clip(
             draw_list_item_marker_tagged(canvas, li, node_id, drawables, x_pt, y_pt);
         }
 
-        // bg / border / shadow outside the clip — same as
-        // `draw_block_inner_paint` but inlined so the opacity wrap
-        // covers the entire clipped region too.
+        // pdfmadness: the clip must use the same open edges as the paint.
+        let slices = is_split.then_some(geom.fragments.as_slice());
+        let style = block_fragment_style(&block.style, slices, page_index);
         if block.visible {
             crate::background::draw_box_shadows(
                 canvas,
-                &block.style,
+                &style,
                 x_pt,
                 y_pt,
                 total_width,
@@ -1875,7 +1882,7 @@ fn draw_under_clip(
             );
             crate::background::draw_background(
                 canvas,
-                &block.style,
+                &style,
                 x_pt,
                 y_pt,
                 total_width,
@@ -1883,7 +1890,7 @@ fn draw_under_clip(
             );
             crate::draw_primitives::draw_block_border(
                 canvas,
-                &block.style,
+                &style,
                 x_pt,
                 y_pt,
                 total_width,
@@ -1896,7 +1903,7 @@ fn draw_under_clip(
         // changed since extract decided this block clips).
         let clip_pushed = if let Some(clip_path) =
             crate::draw_primitives::compute_overflow_clip_path(
-                &block.style,
+                &style,
                 x_pt,
                 y_pt,
                 total_width,
@@ -2236,56 +2243,15 @@ fn draw_under_opacity(
             let para_for_block = drawables.paragraphs.get(&node_id);
             let img_for_block = drawables.images.get(&node_id);
             let svg_for_block = drawables.svgs.get(&node_id);
-            let total_width = block
-                .layout_size
-                .map(|s| s.width.to_f32())
-                .unwrap_or_else(|| frag.width.in_pt().to_f32());
-            // Mirror `draw_block_inner_paint`'s `is_split` height fix.
-            // When this opacity-scoped block spans multiple pages
-            // (one fragment per page slice), use `frag.height` so each
-            // slice paints its per-page bg / border height instead of
-            // the full layout height — without this the bg / border
-            // overflows the page bottom on earlier slices and double-
-            // paints on continuation pages, exactly the bug the
-            // `draw_block_inner_paint` fix addresses for non-opacity
-            // blocks (PR #316). (PR #314 follow-up Devin Review)
             let is_split = geom.is_split();
-            let total_height = block
-                .layout_size
-                .map(|s| {
-                    if is_split && frag.height > crate::units::Px::ZERO {
-                        frag.height.in_pt().to_f32()
-                    } else {
-                        s.height.to_f32()
-                    }
-                })
-                .unwrap_or_else(|| frag.height.in_pt().to_f32());
-            if block.visible {
-                crate::background::draw_box_shadows(
-                    canvas,
-                    &block.style,
-                    x_pt,
-                    y_pt,
-                    total_width,
-                    total_height,
-                );
-                crate::background::draw_background(
-                    canvas,
-                    &block.style,
-                    x_pt,
-                    y_pt,
-                    total_width,
-                    total_height,
-                );
-                crate::draw_primitives::draw_block_border(
-                    canvas,
-                    &block.style,
-                    x_pt,
-                    y_pt,
-                    total_width,
-                    total_height,
-                );
-            }
+            draw_block_inner_paint(
+                canvas,
+                block,
+                x_pt,
+                y_pt,
+                frag,
+                is_split.then_some(geom.fragments.as_slice()),
+            );
             let inner_inset = block.style.content_inset();
             let inner_x = x_pt + inner_inset.0;
             let inner_y = y_pt + inner_inset.1;
@@ -2711,12 +2677,12 @@ fn draw_block_v2(
     x: f32,
     y: f32,
     frag: &crate::pagination_layout::Fragment,
-    is_split: bool,
+    slices: Option<&[crate::pagination_layout::Fragment]>,
 ) {
     use crate::draw_primitives::draw_with_opacity;
 
     draw_with_opacity(canvas, entry.opacity, |canvas| {
-        draw_block_inner_paint(canvas, entry, x, y, frag, is_split);
+        draw_block_inner_paint(canvas, entry, x, y, frag, slices);
     });
 }
 
@@ -2777,6 +2743,34 @@ fn paint_root_block_v2(
     });
 }
 
+// pdfmadness: with box-decoration-break: slice (the default), only the
+// first and last fragments have horizontal edges. Closing a frame at the
+// page break can paint a border over the last row or the next page's text.
+// Repeated headers and fixed boxes are complete copies, not slices.
+fn block_fragment_style<'a>(
+    style: &'a crate::draw_primitives::BlockStyle,
+    slices: Option<&[crate::pagination_layout::Fragment]>,
+    page: u32,
+) -> std::borrow::Cow<'a, crate::draw_primitives::BlockStyle> {
+    use crate::units::Pt;
+    let mut result = std::borrow::Cow::Borrowed(style);
+    if let Some(slices) = slices {
+        if slices.first().is_some_and(|f| f.page_index < page)
+            && (style.border_widths[0] > Pt::ZERO || style.has_radius())
+        {
+            result.to_mut().border_widths[0] = Pt::ZERO;
+            result.to_mut().border_radii[..2].fill([Pt::ZERO; 2]);
+        }
+        if slices.last().is_some_and(|f| f.page_index > page)
+            && (style.border_widths[2] > Pt::ZERO || style.has_radius())
+        {
+            result.to_mut().border_widths[2] = Pt::ZERO;
+            result.to_mut().border_radii[2..].fill([Pt::ZERO; 2]);
+        }
+    }
+    result
+}
+
 /// Block bg / border / shadow paint without the outer `draw_with_opacity`
 /// wrap. Used by `draw_list_item_with_block` so the list-item's
 /// marker and body block share a single opacity transparency group
@@ -2787,7 +2781,7 @@ fn draw_block_inner_paint(
     x: f32,
     y: f32,
     frag: &crate::pagination_layout::Fragment,
-    is_split: bool,
+    slices: Option<&[crate::pagination_layout::Fragment]>,
 ) {
     let total_width = entry
         .layout_size
@@ -2810,7 +2804,7 @@ fn draw_block_inner_paint(
     let total_height = entry
         .layout_size
         .map(|s| {
-            if is_split && frag.height > crate::units::Px::ZERO {
+            if slices.is_some() && frag.height > crate::units::Px::ZERO {
                 frag.height.in_pt().to_f32()
             } else {
                 s.height.to_f32()
@@ -2819,16 +2813,10 @@ fn draw_block_inner_paint(
         .unwrap_or_else(|| frag.height.in_pt().to_f32());
 
     if entry.visible {
-        crate::background::draw_box_shadows(canvas, &entry.style, x, y, total_width, total_height);
-        crate::background::draw_background(canvas, &entry.style, x, y, total_width, total_height);
-        crate::draw_primitives::draw_block_border(
-            canvas,
-            &entry.style,
-            x,
-            y,
-            total_width,
-            total_height,
-        );
+        let style = block_fragment_style(&entry.style, slices, frag.page_index);
+        crate::background::draw_box_shadows(canvas, &style, x, y, total_width, total_height);
+        crate::background::draw_background(canvas, &style, x, y, total_width, total_height);
+        crate::draw_primitives::draw_block_border(canvas, &style, x, y, total_width, total_height);
     }
 }
 
@@ -3180,7 +3168,7 @@ fn draw_block_with_inner_content(
     let inner_y = y + iy;
 
     draw_with_opacity(canvas, block.opacity, |canvas| {
-        draw_block_inner_paint(canvas, block, x, y, frag, is_split);
+        draw_block_inner_paint(canvas, block, x, y, frag, is_split.then_some(fragments));
         if let Some(p) = paragraph {
             draw_paragraph_inner_paint(
                 canvas,
@@ -3251,7 +3239,7 @@ fn draw_list_item_with_block(
             draw_list_item_marker_tagged(canvas, list_item, node_id, drawables, x, y);
         }
         if let Some(b) = block {
-            draw_block_inner_paint(canvas, b, x, y, frag, is_split);
+            draw_block_inner_paint(canvas, b, x, y, frag, is_split.then_some(fragments));
         }
         if let Some(p) = paragraph {
             let run_tag_node_id = run_tag_target(drawables, node_id);
@@ -4944,6 +4932,32 @@ mod tests {
             width: 100.0_f32.as_px(),
             height: height.as_px(),
         }
+    }
+
+    // pdfmadness: open each internal edge, but never a repeated box.
+    #[test]
+    fn split_block_keeps_only_outside_horizontal_borders() {
+        let style = crate::draw_primitives::BlockStyle {
+            border_widths: [2.0_f32.as_pt(); 4],
+            ..Default::default()
+        };
+        let slices = [
+            make_fragment(1, 70.0),
+            make_fragment(2, 100.0),
+            make_fragment(3, 50.0),
+        ];
+        let edges = |page| {
+            block_fragment_style(&style, Some(&slices), page)
+                .border_widths
+                .map(crate::units::Pt::to_f32)
+        };
+        assert_eq!(edges(1), [2., 2., 0., 2.]);
+        assert_eq!(edges(2), [0., 2., 0., 2.]);
+        assert_eq!(edges(3), [0., 2., 2., 2.]);
+        assert_eq!(
+            block_fragment_style(&style, None, 2).border_widths,
+            style.border_widths
+        );
     }
 
     fn make_line(height_pt: f32, baseline_pt: f32) -> crate::paragraph::ShapedLine {

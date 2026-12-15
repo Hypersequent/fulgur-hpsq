@@ -3643,27 +3643,22 @@ fn fragment_block_subtree_inner(
                 // `[page_start_y, page_height_px]` and any
                 // intermediate page is a full strip.
                 if page_index > pre_recursion_page {
-                    // Match the no-recursion strip-overflow shape
-                    // (line ~1713): the parent fragment's height is
-                    // its accumulated logical content on the
-                    // previous page, treated as if the splitting
-                    // child had been laid out in full (without
-                    // fragmentation). The renderer clips the
-                    // overflow visually. Using the visible page
-                    // strip (`page_height_px - page_start_y`)
-                    // instead would stop short of the page's
-                    // margin-area paint that adjacent passing tests
-                    // (mo-006/008) expect.
+                    // pdfmadness: use the remaining strip, not the child's full
+                    // logical height (which ran a split table's frame through
+                    // the footer). A monolithic child can actually paint past
+                    // the strip, as in monolithic-overflow-006/008. Cover only
+                    // its recorded fragment here, never its continuation.
                     let prev_height = if occupied_before_recursion || row_started_on_occupied_strip
                     {
                         occupied_page_extent
                     } else {
-                        // pdfmadness: the rest of the page and no more, as on the pages in between
-                        // (below) and as for a child split line by line (`first_height`). This was
-                        // the child's whole height, left for the renderer to clip, but the renderer
-                        // clips at the paper's edge: the side borders of a box holding a table that
-                        // continues overleaf ran through the bottom margin, across the footer.
-                        (page_height_px - page_start_y).max(0.0)
+                        let child_bottom = geometry
+                            .get(&child_id)
+                            .and_then(|g| g.fragments.first())
+                            .filter(|f| f.page_index == pre_recursion_page)
+                            .map(|f| f.y.to_f32() + f.height.to_f32())
+                            .unwrap_or(0.0);
+                        (page_height_px.max(child_bottom) - page_start_y).max(0.0)
                     };
                     if prev_height > 0.0 {
                         let should_emit = row_state
@@ -5815,6 +5810,30 @@ mod tests {
                     (page, y, h)
                 );
             }
+        }
+    }
+
+    // pdfmadness: monolithic-overflow-006/008 shape. A tall atomic box
+    // actually paints past the page edge. Its flex/grid container's
+    // background must still cover it, but not the text on the next page.
+    #[test]
+    fn parent_covers_monolithic_overflow_but_not_the_tail() {
+        for mode in ["flex", "grid"] {
+            let html = format!(
+                r#"<!doctype html><body style="margin:0"><section id="box" style="display:{mode};background:blue">
+                   <div id="cell"><aside style="height:300px;width:70px"></aside>tail</div>
+                   </section>"#
+            );
+            let mut doc = parse(&html, 220.0);
+            let geom = run_pass(&mut doc, 200.0);
+            let cell = &geom[&find_by_id(&doc, "cell").unwrap()].fragments;
+            let frags = &geom[&find_by_id(&doc, "box").unwrap()].fragments;
+            assert_eq!(frags.len(), 2, "{mode}: {frags:?}");
+            assert_eq!(
+                frags[0].height.to_f32(),
+                300.0,
+                "{mode}: {frags:?} {cell:?}"
+            );
         }
     }
 
